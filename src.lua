@@ -1,6 +1,6 @@
 -- teleport persistence
 
-local SCRIPT_URL = "PASTE_RAW_GITHUB_SCRIPT_URL_HERE"
+local SCRIPT_URL = "https://raw.githubusercontent.com/reta-hater/Nicoles-Gift/refs/heads/main/src.lua"
 
 local queueTeleport = queue_on_teleport
 
