@@ -89,7 +89,7 @@ local produceFarms
 local gardenFarms
 
 -- ver
-local ver = "1.3.0"
+local ver = "1.4.0"
 
 -- changeable vars
 
@@ -1193,7 +1193,7 @@ Library.ToggleKeybind = Options.MenuKeybind
 -- main UI
 
 local AutoFarmGroupbox = Tabs.Main:AddGroupbox({
-    Side = "Right",
+    Side = "Left",
     Name = "Auto Farm",
     Description = "Automatically plant empty cells and harvest ripe plants."
 })
@@ -1320,9 +1320,25 @@ DebugGroupbox:AddButton({
     end
 })
 
+-- Save Manager UI
+
+local SaveManager = loadstring(game:HttpGet(
+    "https://raw.githubusercontent.com/deividcomsono/Obsidian/refs/heads/main/addons/SaveManager.lua"
+))()
+
+SaveManager:SetLibrary(Library)
+SaveManager:IgnoreThemeSettings()
+SaveManager:SetIgnoreIndexes({
+    "MenuKeybind"
+})
+SaveManager:SetFolder("NicolesGift")
+SaveManager:SetSubFolder(tostring(game.PlaceId))
+SaveManager:BuildConfigSection(Tabs.ui_settings, "folder-cog")
+
 Library:OnUnload(function()
     stopAutoFarm()
 end)
 
+SaveManager:LoadAutoloadConfig()
+
 print("Nicole's Gift loaded.")
-        
