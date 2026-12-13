@@ -99,6 +99,9 @@ local Modules = RS:WaitForChild("Modules")
 local RM = require(Modules.Utility.RemoteManager)
 local FarmConfig = require(Modules.Metadata.FarmConfig)
 local GardenData = require(Modules.Utility.GardenData)
+local ScytheVFXModule = require(Modules.Effects.VFX)
+local ScytheConfig = require(Modules.Metadata.ScytheConfig)
+local SwingConfig = require(Modules.Metadata.SwingConfig)
 
 local lp = Players.LocalPlayer
 local world = lp:WaitForChild("PlayerScripts"):WaitForChild("Client"):WaitForChild("World")
@@ -110,7 +113,7 @@ local produceFarms
 local gardenFarms
 
 -- ver
-local ver = "1.5.0"
+local ver = "1.6.0"
 
 -- changeable vars
 
@@ -151,6 +154,7 @@ local SWEEP_MODE = false
 local SWEEP_FIRST_CELL = 13
 local SWEEP_LAST_CELL = 18
 local SWEEP_RANGE = 16
+local SWEEP_BACK_RANGE = SWEEP_RANGE * 0.5
 local SWEEP_STEP_DELAY = 0.08
 
 -- auto farm
@@ -313,6 +317,96 @@ gardenFarms = waitFor(function()
 end, 20)
 
 assert(produceFarms and gardenFarms, "produce or garden registry not found yet")
+
+local function resolveScytheStartSwing()
+    local modules = ScytheVFXModule.Modules
+    local scytheVFX = modules and modules.ScytheVFX
+    local ownHandler = scytheVFX and scytheVFX.Own
+
+    if type(ownHandler) ~= "function" then
+        return nil
+    end
+
+    local ok, upvalues = pcall(debug.getupvalues, ownHandler)
+    if not ok or type(upvalues) ~= "table" then
+        return nil
+    end
+
+    local startSwing = upvalues[3]
+    if type(startSwing) == "function" then
+        return startSwing
+    end
+
+    for _, value in pairs(upvalues) do
+        if type(value) == "function" then
+            local nameOK, name = pcall(debug.info, value, "n")
+            if nameOK and (name == "startSwing" or name == "v_u_156") then
+                return value
+            end
+        end
+    end
+
+    return nil
+end
+
+local SCYTHE_COSMETIC_DURATION = math.max(
+    0.15,
+    math.min(
+        tonumber(ScytheConfig.SwingTime) or 0.75,
+        (tonumber(SwingConfig.Time) or 0.75) * 0.9
+    )
+)
+local SCYTHE_COSMETIC_STEP = math.max(0.12, SCYTHE_COSMETIC_DURATION * 0.55)
+local ScytheStartSwing = waitFor(resolveScytheStartSwing, 10)
+local ScytheSwingQueue = 0
+local ScytheSwingWorkerRunning = false
+local ScytheSwingWarningShown = false
+
+local function queueScytheCosmeticSwing()
+    ScytheSwingQueue += 1
+
+    if ScytheSwingWorkerRunning then
+        return
+    end
+
+    ScytheSwingWorkerRunning = true
+
+    task.spawn(function()
+        while ScytheSwingQueue > 0 do
+            ScytheSwingQueue -= 1
+
+            local character = lp.Character
+            local root = character and character:FindFirstChild("HumanoidRootPart")
+
+            if character and root then
+                if not ScytheStartSwing then
+                    ScytheStartSwing = resolveScytheStartSwing()
+                end
+
+                if ScytheStartSwing then
+                    local ok, err = pcall(
+                        ScytheStartSwing,
+                        character,
+                        SCYTHE_COSMETIC_DURATION,
+                        true
+                    )
+
+                    if not ok and not ScytheSwingWarningShown then
+                        ScytheSwingWarningShown = true
+                        warn("Scythe cosmetic swing failed:", err)
+                    end
+                elseif not ScytheSwingWarningShown then
+                    ScytheSwingWarningShown = true
+                    warn("Scythe cosmetic swing unavailable: ScytheController has not registered its VFX handlers")
+                end
+            end
+
+            task.wait(SCYTHE_COSMETIC_STEP)
+        end
+
+        ScytheSwingWorkerRunning = false
+    end)
+end
 
 local function cellFromView(view)
     local floor
@@ -531,7 +625,12 @@ local printedFenceInfo = false
 
 local function getOwnedFenceParts()
     local farm = myFarmModel()
-    local framPet = farm and farm:FindFirstChild("FramPet")
+    local framPet = farm and (
+        farm:FindFirstChild("Fram Pet")
+        or farm:FindFirstChild("FramPet")
+        or farm:FindFirstChild("Fram Pet", true)
+        or farm:FindFirstChild("FramPet", true)
+    )
     local fenceRoot = framPet and framPet:FindFirstChild("Model")
     local parts = {}
 
@@ -601,32 +700,61 @@ local function walkTo(char, goal, timeout, shouldContinue)
         end
 
         direction = direction.Unit
-
         local knee = Vector3.new(hrp.Position.X, feetY() + 1.5, hrp.Position.Z)
 
         for _, part in ipairs(fenceParts) do
             if part.Parent then
+                local half = part.Size * 0.5
                 local localPoint = part.CFrame:PointToObjectSpace(knee)
-                local half = part.Size / 2
                 local clamped = Vector3.new(
                     math.clamp(localPoint.X, -half.X, half.X),
                     math.clamp(localPoint.Y, -half.Y, half.Y),
                     math.clamp(localPoint.Z, -half.Z, half.Z)
                 )
 
-                local closest = part.CFrame * clamped
+                local closest = part.CFrame:PointToWorldSpace(clamped)
                 local toFence = closest - knee
                 local distance = toFence.Magnitude
+                local smallestXZ = math.min(part.Size.X, part.Size.Z)
 
-                if distance < 0.001 then
-                    if part.Size.X < FENCE_RING_SIZE or part.Size.Z < FENCE_RING_SIZE then
-                        return true
-                    end
-                elseif distance <= FENCE_DETECTION_DISTANCE then
+                if distance < 0.001 and smallestXZ < FENCE_RING_SIZE then
+                    return true
+                end
+
+                if distance <= FENCE_DETECTION_DISTANCE then
                     local flatTo = Vector3.new(toFence.X, 0, toFence.Z)
 
-                    if flatTo.Magnitude < 0.05 or flatTo.Unit:Dot(direction) > 0.3 then
+                    if flatTo.Magnitude < 0.05
+                        or flatTo.Unit:Dot(direction) > 0.3
+                    then
                         return true
+                    end
+                end
+
+                if smallestXZ < FENCE_RING_SIZE then
+                    local localDirection = part.CFrame:VectorToObjectSpace(direction)
+                    local crossesThinAxis
+
+                    if part.Size.X <= part.Size.Z then
+                        crossesThinAxis = math.abs(localDirection.X) > 0.15
+                    else
+                        crossesThinAxis = math.abs(localDirection.Z) > 0.15
+                    end
+
+                    if crossesThinAxis then
+                        local padding = math.max(hrp.Size.X, hrp.Size.Z) * 0.75
+
+                        for ahead = 0, FENCE_DETECTION_DISTANCE, 0.5 do
+                            local probe = knee + direction * ahead
+                            local probeLocal = part.CFrame:PointToObjectSpace(probe)
+
+                            if math.abs(probeLocal.Y) <= half.Y + 0.35
+                                and math.abs(probeLocal.X) <= half.X + padding
+                                and math.abs(probeLocal.Z) <= half.Z + padding
+                            then
+                                return true
+                            end
+                        end
                     end
                 end
             end
@@ -649,6 +777,7 @@ local function walkTo(char, goal, timeout, shouldContinue)
         end
 
         lastFenceJumpAt = os.clock()
+        humanoid.Jump = false
         humanoid.Jump = true
         humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
         humanoid:MoveTo(targetPosition)
@@ -747,9 +876,12 @@ local function walkTo(char, goal, timeout, shouldContinue)
 
                 if stuckFor >= STUCK_JUMP_AFTER
                     and os.clock() - lastFenceJumpAt >= FENCE_JUMP_COOLDOWN
+                    and humanoid.FloorMaterial ~= Enum.Material.Air
                 then
                     lastFenceJumpAt = os.clock()
+                    humanoid.Jump = false
                     humanoid.Jump = true
+                    humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
                     humanoid:MoveTo(position)
                 end
 
@@ -1249,6 +1381,8 @@ local function harvestAllRipe(settle, perFrame, maxAttempts, patience, shouldCon
                     view.id
                 )
 
+                queueScytheCosmeticSwing()
+
                 if i % perFrame == 0 then
                     task.wait()
                 end
@@ -1449,10 +1583,15 @@ local function sweepHarvestRipe(settle, perFrame, maxAttempts, patience, shouldC
                         if not attempted[view.id] and view.soil then
                             local offset = view.soil.Position - currentHrp.Position
                             local flatOffset = Vector3.new(offset.X, 0, offset.Z)
-                            local inFront = flatOffset.Magnitude > 0.001
-                                and flatLook:Dot(flatOffset.Unit) > 0
+                            local directionDot = flatOffset.Magnitude > 0.001
+                                and flatLook:Dot(flatOffset.Unit)
+                                or 0
+                            local inFront = directionDot > 0
+                                and offset.Magnitude <= SWEEP_RANGE
+                            local behind = directionDot < 0
+                                and offset.Magnitude <= SWEEP_BACK_RANGE
 
-                            if offset.Magnitude <= SWEEP_RANGE and inFront then
+                            if inFront or behind then
                                 attempted[view.id] = true
                                 local ok, err = pcall(
                                     RM.Fire,
@@ -1464,6 +1603,7 @@ local function sweepHarvestRipe(settle, perFrame, maxAttempts, patience, shouldC
                                 if ok then
                                     totalSent += 1
                                     sentThisAttempt += 1
+                                    queueScytheCosmeticSwing()
                                 else
                                     warn("Sweep harvest request failed:", err)
                                 end
