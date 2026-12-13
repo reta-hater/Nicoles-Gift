@@ -12,17 +12,13 @@ if type(queueTeleport) ~= "function" and type(syn) == "table" then
     queueTeleport = syn.queue_on_teleport
 end
 
--- Resolve teleport queue clearing function
 local clearQueue = clearqueueonteleport
-
 if type(clearQueue) ~= "function" then
     clearQueue = clear_teleport_queue
 end
-
 if type(clearQueue) ~= "function" then
     clearQueue = clearteleportqueue
 end
-
 if type(clearQueue) ~= "function" and type(syn) == "table" then
     clearQueue = syn.clearqueueonteleport
         or syn.clear_teleport_queue
@@ -65,20 +61,13 @@ then
         end
     ]], SCRIPT_URL)
 
-    -- Clear previous queue BEFORE adding the new script
     if type(clearQueue) == "function" then
         local cleared, clearError = pcall(clearQueue)
-
-        if cleared then
-            print("[Nicole's Gift] Previous teleport queue cleared.")
-        else
+        if not cleared then
             warn("[Nicole's Gift] Queue clearing failed:", clearError)
         end
-    else
-        warn("[Nicole's Gift] Queue clearing unsupported by executor.")
     end
 
-    -- Queue Nicole's Gift for the next teleport
     local success, err = pcall(queueTeleport, queuedCode)
 
     if success then
@@ -120,16 +109,14 @@ local cells = FarmConfig.GardenCapacity()
 local produceFarms
 local gardenFarms
 
-local Options = Library.Options
-Library.ToggleKeybind = Options.MenuKeybind
-
 -- ver
-local ver = "1.4.1"
+local ver = "1.5.0"
 
 -- changeable vars
 
 local SEED = "Midnight Pumpkin Seed"
 local BATCH = 5
+local PLANT_BATCH_DELAY = 0.15
 
 -- movement
 
@@ -143,6 +130,7 @@ local STUCK_TIMEOUT = 2.0
 local STUCK_PROGRESS = 0.2
 local STUCK_JUMP_AFTER = 0.4
 local FENCE_DETECTION_DISTANCE = 5
+local FENCE_RING_SIZE = 12
 local FENCE_JUMP_COOLDOWN = 0.85
 local GROUND_OFFSET = 3
 local BUNNYHOP = true
@@ -157,9 +145,13 @@ local HARVEST_PER_FRAME = 10
 local HARVEST_MAX_ATTEMPTS = 6
 local HARVEST_PATIENCE = 1.5
 
--- produce
+-- sweep harvesting
 
-local PRODUCE_PER_FRAME = 25
+local SWEEP_MODE = false
+local SWEEP_FIRST_CELL = 13
+local SWEEP_LAST_CELL = 18
+local SWEEP_RANGE = 16
+local SWEEP_STEP_DELAY = 0.08
 
 -- auto farm
 
@@ -171,14 +163,13 @@ local AutoFarmRunning = false
 local AutoFarmRunId = 0
 local PendingPlants = {}
 
--- anti afk
+-- anti AFK
 
 local ANTI_AFK = true
-local ANTI_AFK_INTERVAL = 120     -- backup nudge every N seconds, in case Idled doesn't fire
+local ANTI_AFK_INTERVAL = 120
 local antiAfkConnection = nil
 local antiAfkRunId = 0
 
--- a tiny virtual click: resets Roblox's idle timer without moving anything
 local function nudge()
     pcall(function()
         VirtualUser:CaptureController()
@@ -192,7 +183,6 @@ local function startAntiAfk()
     end
 
     antiAfkRunId += 1
-
     local runId = antiAfkRunId
 
     antiAfkConnection = lp.Idled:Connect(nudge)
@@ -200,7 +190,6 @@ local function startAntiAfk()
     task.spawn(function()
         while antiAfkConnection and antiAfkRunId == runId do
             task.wait(ANTI_AFK_INTERVAL)
-
             if antiAfkConnection and antiAfkRunId == runId then
                 nudge()
             end
@@ -210,7 +199,6 @@ end
 
 local function stopAntiAfk()
     antiAfkRunId += 1
-
     if antiAfkConnection then
         antiAfkConnection:Disconnect()
         antiAfkConnection = nil
@@ -245,9 +233,6 @@ Loading.Sidebar:AddLabel("Version: " .. ver)
 Loading.Sidebar:AddLabel("Checking executor capabilities..")
 
 assert(type(filtergc) == "function", "filtergc not found")
-assert(type(getgc) == "function", "getgc not found")
-assert(type(getgenv) == "function", "getgenv not found")
-assert(type(getrenv) == "function", "getrenv not found")
 assert(type(getfenv) == "function", "getfenv not found")
 assert(type(debug) == "table", "debug library not found")
 assert(type(debug.getupvalues) == "function", "debug.getupvalues not found")
@@ -256,9 +241,6 @@ assert(type(debug.info) == "function", "debug.info not found")
 Loading.Sidebar:AddLabel("filtergc: Available")
 Loading.Sidebar:AddLabel("debug.getupvalues: Available")
 Loading.Sidebar:AddLabel("debug.info: Available")
-Loading.Sidebar:AddLabel("getgc: Available")
-Loading.Sidebar:AddLabel("getgenv: Available")
-Loading.Sidebar:AddLabel("getrenv: Available")
 
 task.wait(1)
 
@@ -330,7 +312,7 @@ gardenFarms = waitFor(function()
     return farmMapFromFunction(gardenViewScript, "nearestRipe")
 end, 20)
 
-assert(produceFarms and gardenFarms, "registries not found yet")
+assert(produceFarms and gardenFarms, "produce or garden registry not found yet")
 
 local function cellFromView(view)
     local floor
@@ -545,6 +527,7 @@ local function myFarmModel()
 end
 
 local warnedNoFence = false
+local printedFenceInfo = false
 
 local function getOwnedFenceParts()
     local farm = myFarmModel()
@@ -567,6 +550,14 @@ local function getOwnedFenceParts()
         warn("No fence parts found under your farm; relying on bunnyhop and the stuck-jump backup")
     end
 
+    if DEBUG_WALK and #parts > 0 and not printedFenceInfo then
+        printedFenceInfo = true
+
+        for _, part in ipairs(parts) do
+            print(("fence part: %s | size %s"):format(part:GetFullName(), tostring(part.Size)))
+        end
+    end
+
     return parts
 end
 
@@ -581,11 +572,6 @@ local function walkTo(char, goal, timeout, shouldContinue)
     local deadline = os.clock() + timeout
     local fenceParts = getOwnedFenceParts()
     local lastFenceJumpAt = 0
-    local fenceRayParams = RaycastParams.new()
-    fenceRayParams.FilterType = Enum.RaycastFilterType.Include
-    fenceRayParams.FilterDescendantsInstances = fenceParts
-    fenceRayParams.IgnoreWater = true
-
     local function running()
         return not shouldContinue or shouldContinue()
     end
@@ -614,15 +600,35 @@ local function walkTo(char, goal, timeout, shouldContinue)
             return false
         end
 
-        direction = direction.Unit * FENCE_DETECTION_DISTANCE
+        direction = direction.Unit
 
-        local base = feetY()
+        local knee = Vector3.new(hrp.Position.X, feetY() + 1.5, hrp.Position.Z)
 
-        for _, height in ipairs({ 0.5, 1.5, 2.5, 3.5 }) do
-            local origin = Vector3.new(hrp.Position.X, base + height, hrp.Position.Z)
+        for _, part in ipairs(fenceParts) do
+            if part.Parent then
+                local localPoint = part.CFrame:PointToObjectSpace(knee)
+                local half = part.Size / 2
+                local clamped = Vector3.new(
+                    math.clamp(localPoint.X, -half.X, half.X),
+                    math.clamp(localPoint.Y, -half.Y, half.Y),
+                    math.clamp(localPoint.Z, -half.Z, half.Z)
+                )
 
-            if Workspace:Raycast(origin, direction, fenceRayParams) then
-                return true
+                local closest = part.CFrame * clamped
+                local toFence = closest - knee
+                local distance = toFence.Magnitude
+
+                if distance < 0.001 then
+                    if part.Size.X < FENCE_RING_SIZE or part.Size.Z < FENCE_RING_SIZE then
+                        return true
+                    end
+                elseif distance <= FENCE_DETECTION_DISTANCE then
+                    local flatTo = Vector3.new(toFence.X, 0, toFence.Z)
+
+                    if flatTo.Magnitude < 0.05 or flatTo.Unit:Dot(direction) > 0.3 then
+                        return true
+                    end
+                end
             end
         end
 
@@ -631,6 +637,10 @@ local function walkTo(char, goal, timeout, shouldContinue)
 
     local function forceFenceJump(targetPosition)
         if os.clock() - lastFenceJumpAt < FENCE_JUMP_COOLDOWN then
+            return false
+        end
+
+        if humanoid.FloorMaterial == Enum.Material.Air then
             return false
         end
 
@@ -865,6 +875,62 @@ end
 
 local function plantPen(pen, emptyCells, shouldContinue)
     local planted = 0
+    local character = lp.Character or lp.CharacterAdded:Wait()
+    local humanoid = character:FindFirstChildOfClass("Humanoid")
+    local backpack = lp:FindFirstChildOfClass("Backpack") or lp:WaitForChild("Backpack")
+    local seedTool = backpack:FindFirstChild(SEED) or character:FindFirstChild(SEED)
+
+    if not humanoid or not seedTool then
+        warn("Plant failed: seed tool or Humanoid not found", pen)
+        return planted, false
+    end
+
+    humanoid:EquipTool(seedTool)
+
+    if WALK_TO_GARDENS then
+        local targetPosition
+
+        for _, rec in pairs(gardenFarms) do
+            if rec.owner == lp then
+                for _, view in pairs(rec.views) do
+                    if view.penIndex == pen and view.pen then
+                        local floor = view.pen:GetAttribute("Floor")
+                        local ok, soilPosition = pcall(GardenData.Soil, STAND_CELL)
+
+                        if typeof(floor) == "CFrame"
+                            and ok
+                            and typeof(soilPosition) == "Vector3"
+                        then
+                            targetPosition = floor:PointToWorldSpace(soilPosition)
+                                + Vector3.new(0, GROUND_OFFSET, 0)
+                            break
+                        end
+                    end
+                end
+            end
+
+            if targetPosition then
+                break
+            end
+        end
+
+        if targetPosition then
+            local currentCharacter = lp.Character
+            local reached = currentCharacter
+                and walkTo(currentCharacter, targetPosition, WALK_TIMEOUT, shouldContinue)
+
+            if not reached then
+                local currentHrp = currentCharacter
+                    and currentCharacter:FindFirstChild("HumanoidRootPart")
+
+                if TELEPORT_FALLBACK and currentHrp then
+                    teleportTo(currentHrp, targetPosition)
+                else
+                    warn(("Planting: couldn't walk to pen %d; sending plant requests from current position"):format(pen))
+                end
+            end
+        end
+    end
 
     for first = 1, #emptyCells, BATCH do
         if shouldContinue and not shouldContinue() then
@@ -872,54 +938,36 @@ local function plantPen(pen, emptyCells, shouldContinue)
         end
 
         local list = {}
-
         for i = first, math.min(first + BATCH - 1, #emptyCells) do
             list[#list + 1] = { pen, emptyCells[i] }
         end
 
-        local character = lp.Character or lp.CharacterAdded:Wait()
-        local humanoid = character:FindFirstChildOfClass("Humanoid")
-        local backpack = lp:FindFirstChildOfClass("Backpack") or lp:WaitForChild("Backpack")
-        local seedTool = backpack:FindFirstChild(SEED) or character:FindFirstChild(SEED)
-
-        if not humanoid or not seedTool then
-            warn("Plant failed: seed tool or Humanoid not found", pen, first)
-            return planted, false
-        end
-
-        humanoid:EquipTool(seedTool)
-
-        local ok, err = pcall(
-            RM.Fire,
-            "GardenPlant",
-            SEED,
-            list
-        )
-
-        humanoid:UnequipTools()
-
+        local ok, err = pcall(RM.Fire, "GardenPlant", SEED, list)
         if not ok then
             warn("plant failed:", pen, first, err)
+            humanoid:UnequipTools()
             return planted, false
         end
 
         local pending = PendingPlants[pen]
-
         if not pending then
             pending = {}
             PendingPlants[pen] = pending
         end
 
         local sentAt = os.clock()
-
         for _, pair in ipairs(list) do
             pending[pair[2]] = sentAt
         end
 
         planted += #list
-        task.wait()
+
+        if first + BATCH <= #emptyCells then
+            task.wait(PLANT_BATCH_DELAY)
+        end
     end
 
+    humanoid:UnequipTools()
     return planted, true
 end
 
@@ -950,7 +998,9 @@ local function plantall()
     return plantEmptyCells()
 end
 
--- produce
+-- produce collection (kept as a separate manual action)
+
+local PRODUCE_PER_FRAME = 25
 
 local function collectAllProduce(perFrame)
     perFrame = perFrame or PRODUCE_PER_FRAME
@@ -1028,6 +1078,89 @@ local function visitOrder(from)
     end
 
     return order
+end
+
+
+local function sweepGardenGroups(from)
+    local byPen = {}
+
+    for _, rec in pairs(gardenFarms) do
+        if rec.owner == lp then
+            for _, view in pairs(rec.views) do
+                if view.kind == "Plant" and not view.gone then
+                    local group = byPen[view.penIndex]
+                    if not group then
+                        group = {
+                            pen = view.pen,
+                            views = {},
+                            penIndex = view.penIndex
+                        }
+                        byPen[view.penIndex] = group
+                    end
+                    group.views[#group.views + 1] = view
+                end
+            end
+        end
+    end
+
+    local left = {}
+    for _, group in pairs(byPen) do
+        group.point = standPoint(group)
+        left[#left + 1] = group
+    end
+
+    local order, here = {}, from
+    while #left > 0 do
+        local bestIndex, bestDistance = 1, math.huge
+        for i, group in ipairs(left) do
+            local distance = flat(group.point, here)
+            if distance < bestDistance then
+                bestIndex, bestDistance = i, distance
+            end
+        end
+        local group = table.remove(left, bestIndex)
+        order[#order + 1] = group
+        here = group.point
+    end
+
+    return order
+end
+
+local function sweepCellPosition(group, cell)
+    local floor = group.pen and group.pen:GetAttribute("Floor")
+    if typeof(floor) ~= "CFrame" then
+        return nil
+    end
+
+    local ok, soilPosition = pcall(GardenData.Soil, cell)
+    if not ok or typeof(soilPosition) ~= "Vector3" then
+        return nil
+    end
+
+    return floor:PointToWorldSpace(soilPosition)
+        + Vector3.new(0, GROUND_OFFSET, 0)
+end
+
+local function moveToSweepCell(char, position, shouldContinue)
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if not hrp then
+        return false
+    end
+
+    if WALK_TO_GARDENS then
+        return walkTo(char, position, WALK_TIMEOUT, shouldContinue)
+    end
+
+    teleportTo(hrp, position)
+    return true
+end
+
+local function faceSweepDirection(hrp, fromPosition, toPosition)
+    local offset = toPosition - fromPosition
+    local flatDirection = Vector3.new(offset.X, 0, offset.Z)
+    if flatDirection.Magnitude > 0.01 then
+        hrp.CFrame = CFrame.lookAt(hrp.Position, hrp.Position + flatDirection.Unit)
+    end
 end
 
 -- harvesting
@@ -1170,6 +1303,246 @@ local function harvestAllRipe(settle, perFrame, maxAttempts, patience, shouldCon
     return left
 end
 
+
+local function sweepHarvestRipe(settle, perFrame, maxAttempts, patience, shouldContinue)
+    perFrame = perFrame or HARVEST_PER_FRAME
+    maxAttempts = maxAttempts or HARVEST_MAX_ATTEMPTS
+    patience = patience or HARVEST_PATIENCE
+
+    local function running()
+        return not shouldContinue or shouldContinue()
+    end
+
+    if not settle then
+        local ok, ping = pcall(function()
+            return lp:GetNetworkPing()
+        end)
+        settle = 0.25 + 2 * (ok and ping or 0.1)
+    end
+
+    local character = lp.Character
+    local hrp = character and character:FindFirstChild("HumanoidRootPart")
+    local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+    if not (hrp and humanoid) then
+        warn("Sweep Mode: character is unavailable")
+        return #ripePlants()
+    end
+
+    local backpack = lp:FindFirstChildOfClass("Backpack")
+    local scythe
+    for _, container in ipairs({ character, backpack }) do
+        if container then
+            for _, tool in ipairs(container:GetChildren()) do
+                if tool:IsA("Tool") and tool.Name:lower():find("scythe", 1, true) then
+                    scythe = tool
+                    break
+                end
+            end
+        end
+        if scythe then
+            break
+        end
+    end
+
+    if not scythe then
+        warn("Sweep Mode: no Scythe tool was found in Character or Backpack")
+        return #ripePlants()
+    end
+
+    local equipOK, equipError = pcall(humanoid.EquipTool, humanoid, scythe)
+    if not equipOK then
+        warn("Sweep Mode: couldn't equip Scythe:", equipError)
+        return #ripePlants()
+    end
+
+    local home = hrp.CFrame
+    local groups = sweepGardenGroups(hrp.Position)
+    local visited, totalSent = 0, 0
+
+    for _, group in ipairs(groups) do
+        if not running() then
+            break
+        end
+
+        local penIndex = group.penIndex
+        local stalls = 0
+
+        for attempt = 1, maxAttempts do
+            if not running() then
+                break
+            end
+
+            local before = #ripeIn(penIndex)
+            if before == 0 then
+                break
+            end
+
+            local attempted = {}
+            local sentThisAttempt = 0
+            local routeFailed = false
+
+            for cell = SWEEP_FIRST_CELL, math.min(SWEEP_LAST_CELL, cells) do
+                if not running() then
+                    break
+                end
+
+                local target = sweepCellPosition(group, cell)
+                if not target then
+                    warn(("Sweep Mode: couldn't calculate pen %d cell %d"):format(penIndex, cell))
+                    routeFailed = true
+                    break
+                end
+
+                local previousTarget
+                if cell > SWEEP_FIRST_CELL then
+                    previousTarget = sweepCellPosition(group, cell - 1)
+                else
+                    previousTarget = target - (group.pen:GetAttribute("Floor").LookVector * 2)
+                end
+
+                local currentCharacter = lp.Character
+                if not moveToSweepCell(currentCharacter, target, running) then
+                    if not TELEPORT_FALLBACK then
+                        warn(("Sweep Mode: couldn't reach pen %d cell %d"):format(penIndex, cell))
+                        routeFailed = true
+                        break
+                    end
+                    currentCharacter = lp.Character
+                    local currentHrp = currentCharacter and currentCharacter:FindFirstChild("HumanoidRootPart")
+                    if not currentHrp then
+                        routeFailed = true
+                        break
+                    end
+                    teleportTo(currentHrp, target)
+                end
+
+                task.wait(SWEEP_STEP_DELAY)
+
+                currentCharacter = lp.Character
+                local currentHrp = currentCharacter and currentCharacter:FindFirstChild("HumanoidRootPart")
+                if not currentHrp then
+                    routeFailed = true
+                    break
+                end
+
+                if cell < math.min(SWEEP_LAST_CELL, cells) then
+                    local nextTarget = sweepCellPosition(group, cell + 1)
+                    if nextTarget then
+                        faceSweepDirection(currentHrp, target, nextTarget)
+                    else
+                        faceSweepDirection(currentHrp, previousTarget, target)
+                    end
+                else
+                    faceSweepDirection(currentHrp, previousTarget, target)
+                end
+
+                local look = currentHrp.CFrame.LookVector
+                local flatLook = Vector3.new(look.X, 0, look.Z)
+                if flatLook.Magnitude > 0.001 then
+                    flatLook = flatLook.Unit
+
+                    for _, view in ipairs(ripeIn(penIndex)) do
+                        if not running() then
+                            break
+                        end
+
+                        if not attempted[view.id] and view.soil then
+                            local offset = view.soil.Position - currentHrp.Position
+                            local flatOffset = Vector3.new(offset.X, 0, offset.Z)
+                            local inFront = flatOffset.Magnitude > 0.001
+                                and flatLook:Dot(flatOffset.Unit) > 0
+
+                            if offset.Magnitude <= SWEEP_RANGE and inFront then
+                                attempted[view.id] = true
+                                local ok, err = pcall(
+                                    RM.Fire,
+                                    "GardenAction",
+                                    "Harvest",
+                                    view.penIndex,
+                                    view.id
+                                )
+                                if ok then
+                                    totalSent += 1
+                                    sentThisAttempt += 1
+                                else
+                                    warn("Sweep harvest request failed:", err)
+                                end
+
+                                if sentThisAttempt > 0 and sentThisAttempt % perFrame == 0 then
+                                    task.wait()
+                                end
+                            end
+                        end
+                    end
+                end
+
+                task.wait(SWEEP_STEP_DELAY)
+            end
+
+            local deadline = os.clock() + patience
+            while os.clock() < deadline and #ripeIn(penIndex) > 0 and running() do
+                task.wait(0.1)
+            end
+
+            local remaining = #ripeIn(penIndex)
+            if remaining == 0 then
+                break
+            end
+
+            if remaining >= before then
+                stalls += 1
+            else
+                stalls = 0
+            end
+
+            if routeFailed or stalls >= 2 then
+                warn(("Sweep Mode: pen %d still has %d ripe plants; moving on"):format(
+                    penIndex,
+                    remaining
+                ))
+                break
+            end
+        end
+
+        visited += 1
+    end
+
+    if RETURN_HOME then
+        local currentCharacter = lp.Character
+        local currentHrp = currentCharacter and currentCharacter:FindFirstChild("HumanoidRootPart")
+        if currentHrp then
+            if WALK_TO_GARDENS then
+                local returned = walkTo(currentCharacter, home.Position, WALK_TIMEOUT, running)
+                if not returned then
+                    if TELEPORT_FALLBACK then
+                        currentHrp.CFrame = home
+                        currentHrp.AssemblyLinearVelocity = Vector3.zero
+                    else
+                        warn("Sweep Mode: couldn't walk back home")
+                    end
+                end
+            else
+                currentHrp.CFrame = home
+                currentHrp.AssemblyLinearVelocity = Vector3.zero
+            end
+        end
+    end
+
+    local currentCharacter = lp.Character
+    local currentHumanoid = currentCharacter and currentCharacter:FindFirstChildOfClass("Humanoid")
+    if currentHumanoid then
+        currentHumanoid:UnequipTools()
+    end
+
+    local left = #ripePlants()
+    print(("Sweep finished. Gardens visited: %d | Harvest requests: %d | Ripe remaining: %d"):format(
+        visited,
+        totalSent,
+        left
+    ))
+    return left
+end
+
 -- auto farm
 
 local function startAutoFarm()
@@ -1198,13 +1571,24 @@ local function startAutoFarm()
                     return
                 end
 
-                local remaining = harvestAllRipe(
-                    nil,
-                    HARVEST_PER_FRAME,
-                    HARVEST_MAX_ATTEMPTS,
-                    HARVEST_PATIENCE,
-                    running
-                )
+                local remaining
+                if SWEEP_MODE then
+                    remaining = sweepHarvestRipe(
+                        nil,
+                        HARVEST_PER_FRAME,
+                        HARVEST_MAX_ATTEMPTS,
+                        HARVEST_PATIENCE,
+                        running
+                    )
+                else
+                    remaining = harvestAllRipe(
+                        nil,
+                        HARVEST_PER_FRAME,
+                        HARVEST_MAX_ATTEMPTS,
+                        HARVEST_PATIENCE,
+                        running
+                    )
+                end
 
                 print(("Auto Farm cycle finished. Planted: %d | Ripe remaining: %d"):format(
                     planted,
@@ -1257,6 +1641,24 @@ local Tabs = {
     ui_settings = Window:AddTab("UI Settings", "settings"),
 }
 
+local Options = Library.Options
+
+-- UI settings
+
+local MenuGroupbox = Tabs.ui_settings:AddGroupbox({
+    Side = "Left",
+    Name = "Menu",
+    Description = "Configure the menu keybind."
+})
+
+MenuGroupbox:AddLabel("Menu bind"):AddKeyPicker("MenuKeybind", {
+    Default = "RightShift",
+    NoUI = true,
+    Text = "Menu keybind"
+})
+
+Library.ToggleKeybind = Options.MenuKeybind
+
 -- main UI
 
 local AutoFarmGroupbox = Tabs.Main:AddGroupbox({
@@ -1294,6 +1696,21 @@ local BatchSlider = AutoFarmSettings:AddSlider("PlantBatchSize", {
     Rounding = 0
 })
 
+local PlantDelaySlider = AutoFarmSettings:AddSlider("PlantBatchDelay", {
+    Text = "Plant Batch Delay",
+    Default = PLANT_BATCH_DELAY,
+    Min = 0,
+    Max = 1,
+    Rounding = 2,
+    Suffix = "s"
+})
+
+local SweepToggle = AutoFarmSettings:AddToggle("SweepMode", {
+    Text = "Sweep Mode (Cells 13-18)",
+    Default = SWEEP_MODE,
+    Tooltip = "Walk cells 13-18 with the Scythe equipped; harvest only ripe plants within 16 studs in front."
+})
+
 local WalkToggle = AutoFarmSettings:AddToggle("WalkToGardens", {
     Text = "Walk to Gardens",
     Default = WALK_TO_GARDENS
@@ -1320,6 +1737,14 @@ end)
 
 BatchSlider:OnChanged(function(value)
     BATCH = math.clamp(math.floor(value), 1, cells)
+end)
+
+PlantDelaySlider:OnChanged(function(value)
+    PLANT_BATCH_DELAY = math.max(0, value)
+end)
+
+SweepToggle:OnChanged(function(value)
+    SWEEP_MODE = value
 end)
 
 WalkToggle:OnChanged(function(value)
@@ -1360,7 +1785,13 @@ AutoFarmGroupbox:AddButton({
 AutoFarmGroupbox:AddButton({
     Text = "Harvest Ripe",
     Func = function()
-        task.spawn(harvestAllRipe)
+        task.spawn(function()
+            if SWEEP_MODE then
+                sweepHarvestRipe()
+            else
+                harvestAllRipe()
+            end
+        end)
     end
 })
 
@@ -1396,18 +1827,11 @@ local UtilityGroupbox = Tabs.ui_settings:AddGroupbox({
 local AntiAfkToggle = UtilityGroupbox:AddToggle("AntiAfk", {
     Text = "Anti-AFK",
     Default = ANTI_AFK,
-    Tooltip = "Stops Roblox from kicking you for being idle."
-})
-
-UtilityGroupbox:AddLabel("Menu bind"):AddKeyPicker("MenuKeybind", {
-    Default = "RightShift",
-    NoUI = true,
-    Text = "Menu keybind"
+    Tooltip = "Prevents idle disconnects."
 })
 
 AntiAfkToggle:OnChanged(function(value)
     ANTI_AFK = value
-
     if value then
         startAntiAfk()
     else
