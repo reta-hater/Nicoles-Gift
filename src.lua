@@ -12,6 +12,23 @@ if type(queueTeleport) ~= "function" and type(syn) == "table" then
     queueTeleport = syn.queue_on_teleport
 end
 
+-- Resolve teleport queue clearing function
+local clearQueue = clearqueueonteleport
+
+if type(clearQueue) ~= "function" then
+    clearQueue = clear_teleport_queue
+end
+
+if type(clearQueue) ~= "function" then
+    clearQueue = clearteleportqueue
+end
+
+if type(clearQueue) ~= "function" and type(syn) == "table" then
+    clearQueue = syn.clearqueueonteleport
+        or syn.clear_teleport_queue
+        or syn.clearteleportqueue
+end
+
 if SCRIPT_URL ~= "PASTE_RAW_GITHUB_SCRIPT_URL_HERE"
     and type(queueTeleport) == "function"
 then
@@ -48,6 +65,20 @@ then
         end
     ]], SCRIPT_URL)
 
+    -- Clear previous queue BEFORE adding the new script
+    if type(clearQueue) == "function" then
+        local cleared, clearError = pcall(clearQueue)
+
+        if cleared then
+            print("[Nicole's Gift] Previous teleport queue cleared.")
+        else
+            warn("[Nicole's Gift] Queue clearing failed:", clearError)
+        end
+    else
+        warn("[Nicole's Gift] Queue clearing unsupported by executor.")
+    end
+
+    -- Queue Nicole's Gift for the next teleport
     local success, err = pcall(queueTeleport, queuedCode)
 
     if success then
@@ -73,6 +104,7 @@ local RS = game:GetService("ReplicatedStorage")
 local Players = game:GetService("Players")
 local PathfindingService = game:GetService("PathfindingService")
 local Workspace = game:GetService("Workspace")
+local VirtualUser = game:GetService("VirtualUser")
 
 local Modules = RS:WaitForChild("Modules")
 local RM = require(Modules.Utility.RemoteManager)
@@ -88,8 +120,11 @@ local cells = FarmConfig.GardenCapacity()
 local produceFarms
 local gardenFarms
 
+local Options = Library.Options
+Library.ToggleKeybind = Options.MenuKeybind
+
 -- ver
-local ver = "1.4.0"
+local ver = "1.4.1"
 
 -- changeable vars
 
@@ -135,6 +170,56 @@ local CELL_MATCH_RADIUS = 2.75
 local AutoFarmRunning = false
 local AutoFarmRunId = 0
 local PendingPlants = {}
+
+-- anti afk
+
+local ANTI_AFK = true
+local ANTI_AFK_INTERVAL = 120     -- backup nudge every N seconds, in case Idled doesn't fire
+local antiAfkConnection = nil
+local antiAfkRunId = 0
+
+-- a tiny virtual click: resets Roblox's idle timer without moving anything
+local function nudge()
+    pcall(function()
+        VirtualUser:CaptureController()
+        VirtualUser:ClickButton2(Vector2.new(0, 0))
+    end)
+end
+
+local function startAntiAfk()
+    if antiAfkConnection then
+        return
+    end
+
+    antiAfkRunId += 1
+
+    local runId = antiAfkRunId
+
+    antiAfkConnection = lp.Idled:Connect(nudge)
+
+    task.spawn(function()
+        while antiAfkConnection and antiAfkRunId == runId do
+            task.wait(ANTI_AFK_INTERVAL)
+
+            if antiAfkConnection and antiAfkRunId == runId then
+                nudge()
+            end
+        end
+    end)
+end
+
+local function stopAntiAfk()
+    antiAfkRunId += 1
+
+    if antiAfkConnection then
+        antiAfkConnection:Disconnect()
+        antiAfkConnection = nil
+    end
+end
+
+if ANTI_AFK then
+    startAntiAfk()
+end
 
 -- loader
 
@@ -1172,24 +1257,6 @@ local Tabs = {
     ui_settings = Window:AddTab("UI Settings", "settings"),
 }
 
-local Options = Library.Options
-
--- UI settings
-
-local MenuGroupbox = Tabs.ui_settings:AddGroupbox({
-    Side = "Left",
-    Name = "Menu",
-    Description = "Configure the menu keybind."
-})
-
-MenuGroupbox:AddLabel("Menu bind"):AddKeyPicker("MenuKeybind", {
-    Default = "RightShift",
-    NoUI = true,
-    Text = "Menu keybind"
-})
-
-Library.ToggleKeybind = Options.MenuKeybind
-
 -- main UI
 
 local AutoFarmGroupbox = Tabs.Main:AddGroupbox({
@@ -1320,6 +1387,34 @@ DebugGroupbox:AddButton({
     end
 })
 
+local UtilityGroupbox = Tabs.ui_settings:AddGroupbox({
+    Side = "Right",
+    Name = "Utilities",
+    Description = "Small helpers that run in the background."
+})
+
+local AntiAfkToggle = UtilityGroupbox:AddToggle("AntiAfk", {
+    Text = "Anti-AFK",
+    Default = ANTI_AFK,
+    Tooltip = "Stops Roblox from kicking you for being idle."
+})
+
+UtilityGroupbox:AddLabel("Menu bind"):AddKeyPicker("MenuKeybind", {
+    Default = "RightShift",
+    NoUI = true,
+    Text = "Menu keybind"
+})
+
+AntiAfkToggle:OnChanged(function(value)
+    ANTI_AFK = value
+
+    if value then
+        startAntiAfk()
+    else
+        stopAntiAfk()
+    end
+end)
+
 -- Save Manager UI
 
 local SaveManager = loadstring(game:HttpGet(
@@ -1337,6 +1432,7 @@ SaveManager:BuildConfigSection(Tabs.ui_settings, "folder-cog")
 
 Library:OnUnload(function()
     stopAutoFarm()
+    stopAntiAfk()
 end)
 
 SaveManager:LoadAutoloadConfig()
